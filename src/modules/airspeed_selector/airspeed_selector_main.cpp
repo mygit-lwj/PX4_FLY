@@ -72,7 +72,9 @@
 
 using namespace time_literals;
 
-static constexpr uint32_t SCHEDULE_INTERVAL{100_ms};	/**< The schedule interval in usec (10 Hz) */
+static constexpr uint32_t SCHEDULE_INTERVAL{100_ms};
+
+// Used to low-pass filter throttle for both synthetic airspeed and airspeed validation (first principles check)
 static constexpr float _kThrottleFilterTimeConstant{0.5f};
 
 using matrix::Dcmf;
@@ -181,7 +183,7 @@ private:
 	param_t _param_handle_fw_thr_max{PARAM_INVALID};
 	float _param_fw_thr_max{0.0f};
 
-	AlphaFilter<float> _throttle_filtered{_kThrottleFilterTimeConstant};
+	AlphaFilter<float> _throttle_sp_filtered{_kThrottleFilterTimeConstant};
 	uint64_t _t_last_throttle_fw{0};
 
 	DEFINE_PARAMETERS(
@@ -390,8 +392,8 @@ AirspeedModule::Run()
 		input_data.vel_test_ratio = _estimator_status.vel_test_ratio;
 		input_data.hdg_test_ratio = _estimator_status.hdg_test_ratio;
 		input_data.tecs_timestamp = _tecs_status.timestamp;
-		input_data.fixed_wing_throttle_filtered = _throttle_filtered.getState();
-		input_data.fixed_wing_tecs_throttle_trim = _tecs_status.throttle_trim;
+		input_data.throttle_sp_filtered = _throttle_sp_filtered.getState();
+		input_data.throttle_trim = _tecs_status.throttle_trim;
 
 		// iterate through all airspeed sensors, poll new data from them and update their validators
 		for (int i = 0; i < _number_of_airspeed_sensors; i++) {
@@ -748,7 +750,7 @@ void AirspeedModule::select_airspeed_and_publish()
 
 	airspeed_validated.airspeed_derivative_filtered = _airspeed_validator[valid_airspeed_index -
 					     1].get_airspeed_derivative();
-	airspeed_validated.throttle_filtered = _throttle_filtered.getState();
+	airspeed_validated.throttle_filtered = _throttle_sp_filtered.getState();
 	airspeed_validated.pitch_filtered = _airspeed_validator[valid_airspeed_index - 1].get_pitch_filtered();
 
 	airspeed_validated.airspeed_source = valid_airspeed_index;
@@ -768,7 +770,7 @@ void AirspeedModule::select_airspeed_and_publish()
 		break;
 
 	case AirspeedSource::SYNTHETIC: {
-			airspeed_validated.throttle_filtered = _throttle_filtered.getState();
+			airspeed_validated.throttle_filtered = _throttle_sp_filtered.getState();
 			airspeed_validated.pitch_filtered = _airspeed_validator[0].get_pitch_filtered();
 			float synthetic_airspeed = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
 			airspeed_validated.calibrated_airspeed_m_s = synthetic_airspeed;
@@ -841,26 +843,64 @@ float AirspeedModule::get_synthetic_airspeed(float throttle)
 void AirspeedModule::update_throttle_filter(hrt_abstime now)
 {
 	if (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING) {
-		vehicle_thrust_setpoint_s vehicle_thrust_setpoint_0{};
-		_vehicle_thrust_setpoint_0_sub.copy(&vehicle_thrust_setpoint_0);
 
-		float forward_thrust = vehicle_thrust_setpoint_0.xyz[0];
+		float throttle_sp;
 
-		// if VTOL, use the total thrust vector length (otherwise needs special handling for tailsitters and tiltrotors)
-		if (_vehicle_status.is_vtol) {
-			forward_thrust = sqrtf(vehicle_thrust_setpoint_0.xyz[0] * vehicle_thrust_setpoint_0.xyz[0] +
-					       vehicle_thrust_setpoint_0.xyz[1] * vehicle_thrust_setpoint_0.xyz[1] +
-					       vehicle_thrust_setpoint_0.xyz[2] * vehicle_thrust_setpoint_0.xyz[2]);
+		// We have two options for getting the throttle value:
+		//  - tecs_status.throttle_sp
+		//     - higher level, without battery scaling
+		//     - only available in fixed wing
+		//  - vehicle_thrust_setpoint_0
+		//     - lower level, with battery scaling
+		//     - available also in transitions
+
+		// The filtered throttle value is used for both synthetic
+		// airspeed estimation and airspeed failure detection.
+
+		// For failure detection, we must to use the TECS throttle
+		// setpoint to correctly compare against the TECS trim throttle.
+
+		// For synthetic airspeed, the TECS setpoint is also
+		// preferred, because it more closely matches what the vehicle
+		// does -- when the battery depletes and we command higher
+		// thrust to compensate for it the vehicle does not
+		// accelerate.
+
+		// However, to ensure horizontal aiding during VTOL transitions
+		// (preventing optical flow failsafes), we fall back to the raw
+		// vehicle_thrust_setpoint when TECS is not active.
+
+		if (_time_now_usec - _tecs_status.timestamp < 20_ms) {
+
+			throttle_sp = _tecs_status.throttle_sp;
+
+		} else {
+
+			vehicle_thrust_setpoint_s vehicle_thrust_setpoint_0{};
+			_vehicle_thrust_setpoint_0_sub.copy(&vehicle_thrust_setpoint_0);
+
+			throttle_sp = vehicle_thrust_setpoint_0.xyz[0];
+
+			if (_vehicle_status.is_vtol) {
+				// Use the total thrust vector length (otherwise
+				// needs special handling for tailsitters and
+				// tiltrotors)
+				throttle_sp = sqrtf(vehicle_thrust_setpoint_0.xyz[0] * vehicle_thrust_setpoint_0.xyz[0] +
+						    vehicle_thrust_setpoint_0.xyz[1] * vehicle_thrust_setpoint_0.xyz[1] +
+						    vehicle_thrust_setpoint_0.xyz[2] * vehicle_thrust_setpoint_0.xyz[2]);
+
+			}
+
 		}
 
 		const float dt = static_cast<float>(now - _t_last_throttle_fw) * 1e-6f;
 		_t_last_throttle_fw = now;
 
 		if (dt < FLT_EPSILON || dt > 1.f) {
-			_throttle_filtered.reset(forward_thrust);
+			_throttle_sp_filtered.reset(throttle_sp);
 
 		} else {
-			_throttle_filtered.update(forward_thrust, dt);
+			_throttle_sp_filtered.update(throttle_sp, dt);
 		}
 	}
 }
